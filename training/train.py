@@ -6,6 +6,7 @@
     python train.py --arch u48x7 --from runs/<сеть>/it100000.pt … --text train128-text  # надписи, Э22
     python train.py --arch u48x7 --from runs/u48-rcan-ft/it25000.pt … --al anilibria  # 1080p, Э28
     python train.py … --al anilibria --al-cache teacher-c-sd3-r075.npy --al-share 0.5  # учителя на 720p, Э29
+    python train.py --arch u48x7 --from runs/u48-rcan-ft/it25000.pt … --gan 0.01 --stable 1  # GAN на фон, Э31
 
 Стартует с весов ONNX (AnimeJaNai V2 SUC — то, что сейчас в «Деталях»),
 учится на `data/train/{lq,gt}.npy` (`make_pairs.py`, грузятся в память), каждые `--every`
@@ -226,6 +227,46 @@ def band_energy(x: torch.Tensor) -> torch.Tensor:
     return (F.avg_pool2d(band**2, 16, stride=8) + 1e-8).sqrt()
 
 
+def luma(x: torch.Tensor) -> torch.Tensor:
+    r, g, b = x.unbind(-3)
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b)[:, None]
+
+
+def background(gt: torch.Tensor) -> torch.Tensor:
+    """Маска фона (Э31): 1 там, где у эталона нет контуров — модуль Собеля
+    яркости (после гаусса σ1) меньше 16 уровней в окне 9×9, как в `flicker.py`."""
+    y = gauss(luma(gt), 1.0)
+    k = torch.tensor([[-1.0, 0, 1], [-2, 0, 2], [-1, 0, 1]], device=gt.device) / 4
+    g = torch.hypot(F.conv2d(y, k.view(1, 1, 3, 3), padding=1), F.conv2d(y, k.T.reshape(1, 1, 3, 3), padding=1))
+    return (F.max_pool2d(g, 9, stride=1, padding=4) < 16 / 255).float()
+
+
+def texture_view(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Что видит дискриминатор (Э31): ВЧ яркости (минус гаусс σ3) только на
+    фоне, ×10. Линии, цвет и низ частот ему не видны — состязание идёт лишь за
+    фактуру фона; цветность в плеере всё равно сглажена (σ2, Э12)."""
+    y = luma(x)
+    return (y - gauss(y, 3.0)) * mask * 10
+
+
+class PatchD(nn.Module):
+    """Дискриминатор Э31: PatchGAN 70 px со spectral norm — карта логитов
+    «настоящая фактура» по участкам."""
+
+    def __init__(self, ch: int = 32) -> None:
+        super().__init__()
+        sn = nn.utils.spectral_norm
+        chans = [1, ch, 2 * ch, 4 * ch]
+        layers: list[nn.Module] = []
+        for a, b in zip(chans, chans[1:]):
+            layers += [sn(nn.Conv2d(a, b, 4, 2, 1)), nn.LeakyReLU(0.2)]
+        layers += [sn(nn.Conv2d(4 * ch, 4 * ch, 4, 1, 1)), nn.LeakyReLU(0.2), sn(nn.Conv2d(4 * ch, 1, 4, 1, 1))]
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
 def wl1(a: torch.Tensor, b: torch.Tensor, w: torch.Tensor | None) -> torch.Tensor:
     return F.l1_loss(a, b) if w is None else ((a - b).abs() * w).sum() / (w.sum() * a.shape[-3])
 
@@ -381,6 +422,21 @@ def main() -> None:
     )
     p.add_argument("--al-share", type=float, default=0.25, help="доля батча из пар AniLibria")
     p.add_argument("--al-weight", type=float, default=1.0, help="вес потерь на парах AniLibria")
+    p.add_argument(
+        "--gan",
+        type=float,
+        default=0.0,
+        help="вес состязательной потери (hinge) от PatchD по фактуре фона против эталона (Э31)",
+    )
+    p.add_argument("--gan-warmup", type=int, default=1000, help="шагов, когда учится только дискриминатор")
+    p.add_argument("--d-lr", type=float, default=1e-4, help="lr дискриминатора")
+    p.add_argument(
+        "--stable",
+        type=float,
+        default=0.0,
+        help="вес L1 на фоне между выходами на входе и на нём же с шумом --stable-sigma: против мерцания (Э31)",
+    )
+    p.add_argument("--stable-sigma", type=float, default=1.0, help="СКО шума второго прохода, уровни 8 бит")
     p.add_argument("--from", dest="start", type=Path, help="начать с чекпойнта .pt вместо --init")
     p.add_argument("--every", type=int, default=2_000)
     p.add_argument("--mmap", action="store_true", help="данные через memmap, не в память")
@@ -460,6 +516,14 @@ def main() -> None:
     running = 0.0
     texture_running = 0.0
     al_running = 0.0
+    disc = d_opt = None
+    if args.gan:
+        disc = PatchD().to(device)
+        d_opt = torch.optim.Adam(disc.parameters(), lr=args.d_lr, betas=(0.9, 0.99))
+        say(f"GAN: вес {args.gan}, разминка дискриминатора {args.gan_warmup} шагов, lr D {args.d_lr}")
+    if args.stable:
+        say(f"устойчивость: вес {args.stable}, шум σ {args.stable_sigma} уровня")
+    d_running = adv_running = stable_running = 0.0
 
     for it in range(1, args.iters + 1):
         idx = np.sort(rng.choice(len(lq_all), args.batch - n_text - n_al, replace=False))
@@ -518,6 +582,30 @@ def main() -> None:
             share = n_al / args.batch
             loss = (1 - share) * loss + share * args.al_weight * al_loss
             al_running += al_loss.item()
+        if disc is not None or args.stable:
+            bg = background(gt)
+        if disc is not None:
+            # Пара выровнена: эталон и выход одного фрагмента под одной маской —
+            # по форме маски их не различить, только по фактуре.
+            real, fake = texture_view(gt, bg), texture_view(out, bg)
+            d_loss = F.relu(1 - disc(real)).mean() + F.relu(1 + disc(fake.detach())).mean()
+            d_opt.zero_grad(set_to_none=True)
+            d_loss.backward()
+            d_opt.step()
+            d_running += d_loss.item()
+            if it > args.gan_warmup:
+                disc.requires_grad_(False)
+                adv = -disc(fake).mean()
+                disc.requires_grad_(True)
+                loss = loss + args.gan * adv
+                adv_running += adv.item()
+        if args.stable:
+            # Тот же вход с шумом — как соседний кадр Kodik на статике: фон
+            # не должен меняться сильнее, чем меняется вход.
+            out2 = model(lq + torch.randn_like(lq) * (args.stable_sigma / 255))
+            st = ((out2 - out).abs() * bg).sum() / (bg.sum() * 3 + 1)
+            loss = loss + args.stable * st
+            stable_running += st.item()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -528,8 +616,10 @@ def main() -> None:
             rate = it / (time.time() - started)
             tail = f"  фактура {texture_running / 200:.5f}" if args.texture else ""
             tail += f"  AniLibria {al_running / 200:.5f}" if al is not None else ""
+            tail += f"  D {d_running / 200:.4f}  adv {adv_running / 200:.4f}" if disc is not None else ""
+            tail += f"  устойч. {stable_running / 200:.5f}" if args.stable else ""
             say(f"{it:>6}  loss {running / 200:.5f}{tail}  lr {sched.get_last_lr()[0]:.2e}  {rate:.1f} it/s")
-            running = texture_running = al_running = 0.0
+            running = texture_running = al_running = d_running = adv_running = stable_running = 0.0
         if it % args.every == 0 or it == args.iters:
             vs_gt, vs_teacher = validate(model, teacher, device)
             # «Лучший» — по той цели, к которой модель и тянется.
@@ -538,6 +628,8 @@ def main() -> None:
             torch.save(state, args.run / "last.pt")
             torch.save(state, args.run / f"it{it}.pt")
             torch.save(model.state_dict(), args.run / "last_train.pt")
+            if disc is not None:
+                torch.save(disc.state_dict(), args.run / "disc.pt")
             mark = ""
             if value > best:
                 best = value
