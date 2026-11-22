@@ -168,6 +168,8 @@ export interface LayerShaderOptions {
   tailScale?: number;
   /** Последний слой: цветность — из сглаженной цветности кадра, не от сети. */
   chroma?: boolean;
+  /** Растягивать цветность по яркости сети (Э33): σ яркости, 0 — билинейно. */
+  chromaGuide?: number;
   /** Сеть на половинной сетке (`SRVGGNetCompactU`), только быстрые ядра. */
   unshuffle?: boolean;
 }
@@ -219,7 +221,7 @@ ${fill}
  * С `chroma` от сети берётся только яркость, цветность — из сглаженной
  * цветности кадра (`chromaShader`), билинейно: см. CompactPipelineDescriptor.
  */
-function storeTail(scale: number, at: (o: number) => string, indent: string, chroma: boolean): string {
+function storeTail(scale: number, at: (o: number) => string, indent: string, chroma: boolean, guide: number): string {
   const lines = [
     'let c = textureLoad(orig, vec2i(i32(ox), i32(oy)), 0);',
     'let base = V(f16(c.r), f16(c.g), f16(c.b), 0.0h);',
@@ -232,7 +234,7 @@ function storeTail(scale: number, at: (o: number) => string, indent: string, chr
       if (chroma) {
         lines.push(`{ let p = ${at2};`
           + ` let uv = (vec2f(p) + 0.5) / vec2f(f32(dims.width * ${scale}u), f32(dims.height * ${scale}u));`
-          + ` textureStore(dst, p, vec4f(withChroma(${rgb}, textureSampleLevel(chroma, chromaSampler, uv, 0.0).xy), 1.0)); }`);
+          + ` textureStore(dst, p, vec4f(withChroma(${rgb}, ${chromaLookup(rgb, guide)}), 1.0)); }`);
       } else {
         lines.push(`textureStore(dst, ${at2}, vec4f(saturate(${rgb}), 1.0));`);
       }
@@ -280,7 +282,8 @@ export const CHROMA_GROUP = 8;
  * Края — повтором крайнего пикселя. Выход rgba16float (rg16float нет среди
  * базовых форматов storage-текстур), заняты xy.
  */
-export function chromaShader(axis: 'x' | 'y', sigma: number, threshold = 0): string {
+export function chromaShader(axis: 'x' | 'y', sigma: number, threshold = 0, guide = 0): string {
+  if (guide > 0) return guidedChromaShader(axis, sigma, threshold, guide);
   const taps = gaussTaps(sigma);
   const radius = (taps.length - 1) / 2;
   const at = (q: string) => (axis === 'x' ? `toChroma(textureLoad(src, ${q}, 0).rgb)` : `textureLoad(src, ${q}, 0).xy`);
@@ -326,8 +329,94 @@ ${body}
 `;
 }
 
+/**
+ * То же с яркостью кадра как подсказкой (Э33): отсчёт по другую сторону линии
+ * (перепад яркости порядка `guide`) почти не берётся. В z — яркость своего
+ * пикселя, по ней хвост сети растягивает цветность (`guidedChroma`).
+ */
+function guidedChromaShader(axis: 'x' | 'y', sigma: number, threshold: number, guide: number): string {
+  const taps = gaussTaps(sigma);
+  const radius = (taps.length - 1) / 2;
+  const at = (q: string) => (axis === 'x' ? `chromaLuma(textureLoad(src, ${q}, 0).rgb)` : `textureLoad(src, ${q}, 0).xyz`);
+  const step = axis === 'x' ? 'vec2i(k, 0)' : 'vec2i(0, k)';
+  const chroma = threshold > 0 ? ` + dot(d.xy, d.xy) * ${(1 / (2 * threshold * threshold)).toFixed(4)}` : '';
+  return `${CHROMA_WGSL}
+
+fn chromaLuma(rgb: vec3f) -> vec3f {
+  return vec3f(toChroma(rgb), dot(rgb, vec3f(KR, KG, KB)));
+}
+
+const TAPS = array<f32, ${taps.length}>(${taps.map((w) => w.toFixed(8)).join(', ')});
+
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(${CHROMA_GROUP}, ${CHROMA_GROUP}, 1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = vec2i(textureDimensions(src));
+  let p = vec2i(id.xy);
+  if (p.x >= size.x || p.y >= size.y) { return; }
+  let c = ${at('p')};
+  var sum = vec2f(0.0);
+  var norm = 0.0;
+  for (var i = 0; i < ${taps.length}; i++) {
+    let k = i - ${radius};
+    let q = clamp(p + ${step}, vec2i(0), size - 1);
+    let v = ${at('q')};
+    let d = v - c;
+    let w = TAPS[i] * exp(-(d.z * d.z * ${(1 / (2 * guide * guide)).toFixed(4)}${chroma}));
+    sum += w * v.xy;
+    norm += w;
+  }
+  textureStore(dst, p, vec4f(sum / norm, c.z, 1.0));
+}
+`;
+}
+
+/**
+ * Растяжение цветности по яркости сети (Э33): билинейные веса четырёх
+ * соседей умножаются на близость их яркости к яркости пикселя выхода. Малая
+ * добавка — если не подходит никто, остаётся обычная билинейная выборка.
+ */
+function guidedChromaWgsl(guide: number): string {
+  return `fn guidedChroma(uv: vec2f, y: f32) -> vec2f {
+  let size = textureDimensions(chroma);
+  let t = uv * vec2f(size) - 0.5;
+  let base = floor(t);
+  let f = t - base;
+  let i = vec2i(base);
+  let last = vec2i(size) - 1;
+  let a = textureLoad(chroma, clamp(i, vec2i(0), last), 0).xyz;
+  let b = textureLoad(chroma, clamp(i + vec2i(1, 0), vec2i(0), last), 0).xyz;
+  let c = textureLoad(chroma, clamp(i + vec2i(0, 1), vec2i(0), last), 0).xyz;
+  let d = textureLoad(chroma, clamp(i + vec2i(1, 1), vec2i(0), last), 0).xyz;
+  let near = vec4f(a.z, b.z, c.z, d.z) - y;
+  let w = vec4f((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y)
+    * (exp(-near * near * ${(1 / (2 * guide * guide)).toFixed(4)}) + 0.01);
+  return (w.x * a.xy + w.y * b.xy + w.z * c.xy + w.w * d.xy) / (w.x + w.y + w.z + w.w);
+}
+`;
+}
+
+/** Цветность пикселя выхода: билинейно или по яркости сети `rgb`. */
+function chromaLookup(rgb: string, guide: number): string {
+  return guide > 0
+    ? `guidedChroma(uv, dot(${rgb}, vec3f(KR, KG, KB)))`
+    : 'textureSampleLevel(chroma, chromaSampler, uv, 0.0).xy';
+}
+
+/** Объявления хвоста с цветностью мимо сети. */
+function chromaBindings(guide: number): string {
+  return `${guide > 0 ? '' : '@group(0) @binding(6) var chromaSampler: sampler;\n'}@group(0) @binding(7) var chroma: texture_2d<f32>;
+
+${WITH_CHROMA_WGSL}
+${guide > 0 ? `\n${guidedChromaWgsl(guide)}` : ''}`;
+}
+
 /** Ядро `reference`: как в anion-dl. */
-function referenceMain(layer: CompactLayerMeta, inGroups: number, tailScale: number | undefined, chroma: boolean): string {
+function referenceMain(
+  layer: CompactLayerMeta, inGroups: number, tailScale: number | undefined, chroma: boolean, guide: number,
+): string {
   const out = layer.out;
   const lines = [
     '  let ox = wg.x * 8u + lid.x;',
@@ -349,7 +438,7 @@ function referenceMain(layer: CompactLayerMeta, inGroups: number, tailScale: num
     lines.push(...range(out).map((o) => `  a${o} = select(f32(blob[dims.preluBase + ${Math.floor(o / PACK)}u][${o % PACK}]) * a${o}, a${o}, a${o} >= 0.0);`));
   }
   if (tailScale) {
-    lines.push(storeTail(tailScale, (o) => `f16(a${o})`, '  ', chroma));
+    lines.push(storeTail(tailScale, (o) => `f16(a${o})`, '  ', chroma, guide));
   } else {
     lines.push(`  let outBase = (oy * dims.width + ox) * ${groups(out)}u;`);
     for (let og = 0; og < groups(out); og += 1) {
@@ -365,7 +454,7 @@ function referenceMain(layer: CompactLayerMeta, inGroups: number, tailScale: num
  * считает `outG / threads.z` выходных групп: группа k — `lid.z * mine + k`.
  */
 function fastMain(
-  layer: CompactLayerMeta, inGroups: number, kernel: CompactKernel, tailScale: number | undefined, chroma: boolean,
+  layer: CompactLayerMeta, inGroups: number, kernel: CompactKernel, tailScale: number | undefined, chroma: boolean, guide: number,
 ): string {
   const { threads, block } = geometry(kernel, Boolean(tailScale));
   const [rw, rh] = kernelRegion(kernel);
@@ -413,7 +502,7 @@ function fastMain(
       }
     }
     if (tailScale) {
-      lines.push(storeTail(tailScale, (o) => `f16(r${Math.floor(o / PACK)}[${o % PACK}])`, '      ', chroma));
+      lines.push(storeTail(tailScale, (o) => `f16(r${Math.floor(o / PACK)}[${o % PACK}])`, '      ', chroma, guide));
     } else {
       lines.push(`      let ob = (oy * dims.width + ox) * ${outG}u;`);
       lines.push(...range(mine).map((k) => `      dst[ob + ${og(k)}] = V(r${k});`));
@@ -431,9 +520,13 @@ function fastMain(
  * (последний слой с `chroma`).
  */
 export function layerShader({
-  kernel, layer, first, tailScale, chroma = false, unshuffle = false,
+  kernel, layer, first, tailScale, chroma = false, chromaGuide = 0, unshuffle = false,
 }: LayerShaderOptions): string {
-  if (unshuffle) return unshuffleLayerShader({ kernel, layer, first, tailScale, chroma });
+  if (unshuffle) {
+    return unshuffleLayerShader({
+      kernel, layer, first, tailScale, chroma, chromaGuide,
+    });
+  }
   const withChroma = Boolean(tailScale) && chroma;
   const inGroups = first ? 1 : layer.inGroups;
   const { threads } = geometry(kernel, Boolean(tailScale));
@@ -461,11 +554,7 @@ ${tailScale
 @group(0) @binding(3) var<storage, read> blob: array<V>;
 ${tailScale ? '@group(0) @binding(4) var orig: texture_2d<f32>;' : ''}
 ${fast ? '@group(0) @binding(5) var<storage, read> weights: array<mat4x4<f16>>;' : ''}
-${withChroma ? `@group(0) @binding(6) var chromaSampler: sampler;
-@group(0) @binding(7) var chroma: texture_2d<f32>;
-
-${WITH_CHROMA_WGSL}
-` : ''}
+${withChroma ? chromaBindings(chromaGuide) : ''}
 var<workgroup> tile: array<V, ${hw * hh * inGroups}>;
 
 @compute @workgroup_size(${threads.join(', ')})
@@ -476,7 +565,7 @@ fn main(
 ) {
 ${loadTile(first, threads[0] * threads[1] * threads[2], region, fast)}
 
-${fast ? fastMain(layer, inGroups, kernel, tailScale, withChroma) : referenceMain(layer, inGroups, tailScale, withChroma)}
+${fast ? fastMain(layer, inGroups, kernel, tailScale, withChroma, chromaGuide) : referenceMain(layer, inGroups, tailScale, withChroma, chromaGuide)}
 }
 `;
 }
@@ -494,7 +583,7 @@ const U_BLOCK: [number, number] = [2, 2];
 const U_TILE_GROUPS = 6;
 
 function unshuffleLayerShader({
-  kernel, layer, first, tailScale, chroma = false,
+  kernel, layer, first, tailScale, chroma = false, chromaGuide = 0,
 }: Omit<LayerShaderOptions, 'unshuffle'>): string {
   if (kernel !== 'fast' && kernel !== 'fast-f32acc') {
     throw new Error(`Compact: половинная сетка есть только у ядер fast и fast-f32acc, не у ${kernel}`);
@@ -591,7 +680,7 @@ ${fill}
       }
     }
     if (tailScale) {
-      lines.push(storeTailU(tailScale, withChroma));
+      lines.push(storeTailU(tailScale, withChroma, chromaGuide));
     } else {
       lines.push(`      let ob = (oy * dims.width + ox) * ${outG}u;`);
       lines.push(...range(mine).map((k) => `      dst[ob + ${og(k)}] = V(r${k});`));
@@ -619,11 +708,7 @@ ${tailScale
 @group(0) @binding(3) var<storage, read> blob: array<V>;
 ${tailScale ? '@group(0) @binding(4) var orig: texture_2d<f32>;' : ''}
 @group(0) @binding(5) var<storage, read> weights: array<mat4x4<f16>>;
-${withChroma ? `@group(0) @binding(6) var chromaSampler: sampler;
-@group(0) @binding(7) var chroma: texture_2d<f32>;
-
-${WITH_CHROMA_WGSL}
-` : ''}
+${withChroma ? chromaBindings(chromaGuide) : ''}
 var<workgroup> tile: array<V, ${hw * hh * chunk}>;
 
 @compute @workgroup_size(${U_THREADS.join(', ')})
@@ -643,7 +728,7 @@ ${lines.join('\n')}
  * пикселя сетки, `r0..r2` — R, G, B этой строки по столбцам. Skip — кадр
  * ближайшим соседом ×scale, как у SUC.
  */
-function storeTailU(scale: number, chroma: boolean): string {
+function storeTailU(scale: number, chroma: boolean, guide: number): string {
   const s = 2 * scale;
   const lines: string[] = [];
   for (let col = 0; col < s; col += 1) {
@@ -651,7 +736,7 @@ function storeTailU(scale: number, chroma: boolean): string {
     const rgb = `vec3f(vec3h(f16(r0[${col}]) + f16(c.r), f16(r1[${col}]) + f16(c.g), f16(r2[${col}]) + f16(c.b)))`;
     const store = chroma
       ? 'let uv = (vec2f(p) + 0.5) / vec2f(textureDimensions(dst));'
-        + ` textureStore(dst, p, vec4f(withChroma(${rgb}, textureSampleLevel(chroma, chromaSampler, uv, 0.0).xy), 1.0));`
+        + ` textureStore(dst, p, vec4f(withChroma(${rgb}, ${chromaLookup(rgb, guide)}), 1.0));`
       : `textureStore(dst, p, vec4f(saturate(${rgb}), 1.0));`;
     // За кадром (нечётная сторона) не пишем: textureStore там и так ничего не
     // делает, но textureLoad из orig вне кадра — неопределённое значение.

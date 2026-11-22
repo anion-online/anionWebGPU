@@ -44,6 +44,14 @@ export interface ModeCompactPresetPipelineDescriptor extends Anime4KPresetPipeli
    * цели ≤ 1.2× исходника пресет отдаёт исходный кадр (Э32).
    */
   always?: boolean;
+  /**
+   * Размер входа сети (Э33): меньше исходника — кадр сначала уменьшается до
+   * него (Catmull-Rom). Когда цель меньше исходника (1080p в окне), сеть на
+   * полном кадре считает пиксели, которых не видно. Не больше исходника.
+   */
+  inputDimensions?: { width: number; height: number };
+  /** Цветность по контурам яркости (Э33). См. CompactPipelineDescriptor. */
+  chromaGuide?: number;
 }
 
 /**
@@ -67,7 +75,7 @@ export class ModeCompact implements Anime4KPipeline {
   constructor({
     device, inputTexture, nativeDimensions, targetDimensions, model, kernel,
     skipUnchanged = false, unchangedThreshold = 0, chromaSigma = 2, chromaThreshold = 0, deband, restore,
-    always = false,
+    always = false, inputDimensions, chromaGuide = 0,
   }: ModeCompactPresetPipelineDescriptor) {
     let currentTexture = inputTexture;
     if (always || (targetDimensions.width > 1.2 * nativeDimensions.width
@@ -78,6 +86,15 @@ export class ModeCompact implements Anime4KPipeline {
         : undefined;
       if (gate) this.pipelines.push(gate);
       this.gate = gate;
+
+      const network = inputDimensions ?? nativeDimensions;
+      if (network.width < nativeDimensions.width && network.height < nativeDimensions.height) {
+        const shrink = new Downscale({
+          device, inputTexture: currentTexture, targetDimensions: network, clamp: true, gate, name: 'input downscale',
+        });
+        this.pipelines.push(shrink);
+        currentTexture = shrink.getOutputTexture();
+      }
 
       // До сети: ступенька градиента иначе прорисовывается как край. Ворота
       // сравнивают исходный кадр — дебандинг на их решение не влияет.
@@ -96,13 +113,13 @@ export class ModeCompact implements Anime4KPipeline {
       }
 
       const upscale = new CompactSR({
-        device, inputTexture: currentTexture, model, kernel, gate, chromaSigma, chromaThreshold,
+        device, inputTexture: currentTexture, model, kernel, gate, chromaSigma, chromaThreshold, chromaGuide,
       });
       this.pipelines.push(upscale);
       currentTexture = upscale.getOutputTexture();
 
-      if (targetDimensions.width < 2 * nativeDimensions.width
-          && targetDimensions.height < 2 * nativeDimensions.height) {
+      if (targetDimensions.width < 2 * network.width
+          && targetDimensions.height < 2 * network.height) {
         const downscale = new Downscale({
           device, inputTexture: currentTexture, targetDimensions, gate,
         });

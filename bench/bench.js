@@ -115,6 +115,8 @@ async function presetOptions(mode, precision) {
     chromaThreshold: Number($('compactChromaThreshold').value),
     restore: $('compactRestore').value || undefined,
     always: true,
+    chromaGuide: Number($('compactGuide').value) || 0,
+    inputToTarget: $('compactInput').checked,
     deband: $('deband').checked && {
       threshold: Number($('debandThreshold').value),
       range: Number($('debandRange').value),
@@ -391,12 +393,17 @@ function show(title, img, diffWith) {
 // ---------- прогон ----------
 
 function buildPreset(lib, mode, device, input, src, dst, extra = {}) {
+  const { inputToTarget, ...options } = extra;
+  // Вход сети под размер цели, не ниже 720p, — как в плеере anion (Э33).
+  const shrink = Math.max(dst[1], 720) / src[1];
   return new lib[mode]({
     device,
     inputTexture: input,
     nativeDimensions: { width: src[0], height: src[1] },
     targetDimensions: { width: dst[0], height: dst[1] },
-    ...extra,
+    ...(inputToTarget && shrink < 0.95
+      ? { inputDimensions: { width: Math.round(src[0] * shrink), height: Math.round(src[1] * shrink) } } : {}),
+    ...options,
   });
 }
 
@@ -465,6 +472,8 @@ async function run() {
             $('compactKernel').value,
             weights !== COMPACT_REFERENCE_WEIGHTS ? weights : '',
             `σ${$('compactChroma').value}${Number($('compactChromaThreshold').value) > 0 ? `t${$('compactChromaThreshold').value}` : ''}`,
+            Number($('compactGuide').value) > 0 ? `g${$('compactGuide').value}` : '',
+            $('compactInput').checked ? 'вход-под-окно' : '',
             $('compactRestore').value ? `restore-${$('compactRestore').value}` : '',
             $('deband').checked ? `deband${$('debandThreshold').value}r${$('debandRange').value}i${$('debandIterations').value}` : '',
           ].filter(Boolean).join('/')
@@ -489,7 +498,11 @@ async function run() {
         // «Деталей» — ядро reference из той же сборки (перенос anion-dl) с
         // весами JaNai V2: при других весах сверка — это A/B моделей.
         const refLib = compact ? candidateLib : baselineLib;
-        const refOptions = compact
+        // С правками Э33 эталон — та же сеть без них: время честно сравнимо.
+        const e33 = compact && (options.chromaGuide > 0 || options.inputToTarget);
+        const refOptions = e33
+          ? { ...options, chromaGuide: 0, inputToTarget: false }
+          : compact
           ? { ...options, kernel: 'reference', model: await loadCompactModel(COMPACT_REFERENCE_WEIGHTS) }
           : {};
         if (withBaseline && refLib[mode]) {
@@ -504,7 +517,7 @@ async function run() {
           verdict = compare(a, b, $('ignoreEdge').checked);
           if (gpuErrors) verdict = { text: `GPU-ошибки (${gpuErrors}) — сверка недостоверна`, ok: false };
           if (sc === scenarios[0]) {
-            show(`${label} · эталон ${compact ? `reference/${COMPACT_REFERENCE_WEIGHTS}` : $('reference').value}`, b);
+            show(`${label} · эталон ${e33 ? 'без правок Э33' : compact ? `reference/${COMPACT_REFERENCE_WEIGHTS}` : $('reference').value}`, b);
             show(`${label} · кандидат`, a);
             show(`${label} · |Δ| ×16`, a, b);
           }

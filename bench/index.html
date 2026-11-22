@@ -63,6 +63,7 @@
           <option value="u48-3">U48-3 — «Максимальное» в anion (Э20)</option>
           <option value="u48-restore">U48-3 + Restore внутри — дистилляция (Э23)</option>
           <option value="u32-restore">U32 + Restore внутри — «Сильное» (Э23)</option>
+          <option value="u48-5">U48-5 — «Максимальное» в anion (Э26)</option>
           <option value="u48-8">U48-8 — «Максимальное» в anion (Э29)</option>
           <option value="u32-8">U32-8 — ступень «Максимального», дистилляция U48-8 (Э30)</option>
           <option value="u32-5">U32-5 — ступень «Максимального», дистилляция U48-5 (Э30)</option>
@@ -77,6 +78,8 @@
           <option value="2">сглаженный σ2 (Э12, по умолчанию)</option>
           <option value="0">от сети (до Э12)</option>
         </select>, порог <input type="number" id="compactChromaThreshold" value="0" min="0" step="0.005" style="width:4em"> (Э27; 0 — без порога)</label>
+      <label>Э33: цвет по яркости <input type="number" id="compactGuide" value="0" min="0" step="0.01" style="width:4em"> (в anion 0.05; 0 — нет)</label>
+      <label><input type="checkbox" id="compactInput"> Э33: вход сети под размер цели (1080→788)</label>
       <label>Restore «Деталей» (Э23)
         <select id="compactRestore"><option value="">нет</option><option value="before">до сети</option><option value="after">после (как в CA)</option></select></label>
       <label><input type="checkbox" id="deband"> дебандинг «Деталей» (Э21):

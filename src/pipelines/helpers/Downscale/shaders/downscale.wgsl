@@ -5,6 +5,7 @@
 // алиасинг на тонких линиях.
 override FILTER: u32 = 1u; // 0 — билинейно, 1 — Catmull-Rom
 override AXIS: u32 = 0u; // для Catmull-Rom: 0 — проход по x, 1 — по y
+override CLAMP: bool = false; // зажать в 0..1: выбросы Catmull-Rom сети не нужны
 // deRing() и DERING — эпилог Clamp Highlights (ClampHighlights/shaders/dering.wgsl).
 
 @group(0) @binding(0) var tex_in: texture_2d<f32>;
@@ -56,5 +57,9 @@ fn computeMain(@builtin(global_invocation_id) gid: vec3u) {
     sum += w * textureLoad(tex_in, clamp(p, vec2i(0), edge), 0);
     weight += w;
   }
-  textureStore(tex_out, gid.xy, deRing(sum / weight, vec2i(gid.xy), vec2f(dim_out)));
+  var result = sum / weight;
+  if (CLAMP) {
+    result = saturate(result);
+  }
+  textureStore(tex_out, gid.xy, deRing(result, vec2i(gid.xy), vec2f(dim_out)));
 }

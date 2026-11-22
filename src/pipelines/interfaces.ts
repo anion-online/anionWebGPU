@@ -68,6 +68,8 @@ export interface DownscalePipelineDescriptor {
   filter?: 'catmull-rom' | 'bilinear';
   /** Статистика ClampStats: зажим ореолов прямо в последнем проходе. */
   deRing?: GPUTexture;
+  /** Зажать выход в 0..1 (только 'catmull-rom'): фильтр даёт выбросы у краёв. */
+  clamp?: boolean;
   /** Ворота повторов: проходы запускаются косвенно и на повторе пропускаются. */
   gate?: FrameGate;
   name?: string;

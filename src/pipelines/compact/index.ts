@@ -42,6 +42,12 @@ export interface CompactPipelineDescriptor {
    * ореол. 0.02 — блоки гаснут как при σ2, края втрое резче (Э27).
    */
   chromaThreshold?: number;
+  /**
+   * Цветность по контурам яркости (Э33): σ яркости (доли 0..1), 0 — без неё.
+   * Сглаживание не смешивает цвета по разные стороны линии, а растяжение до
+   * выхода следует чёткой яркости сети вместо билинейной выборки.
+   */
+  chromaGuide?: number;
   name?: string;
 }
 
@@ -72,7 +78,8 @@ export class CompactSR implements Anime4KPipeline {
   private launch: Launch;
 
   constructor({
-    device, inputTexture, model, kernel = 'fast', gate, chromaSigma = 0, chromaThreshold = 0, name = 'CompactSR',
+    device, inputTexture, model, kernel = 'fast', gate, chromaSigma = 0, chromaThreshold = 0,
+    chromaGuide = 0, name = 'CompactSR',
   }: CompactPipelineDescriptor) {
     this.name = name;
     const { meta, weights } = model;
@@ -84,6 +91,7 @@ export class CompactSR implements Anime4KPipeline {
       throw new Error(`${name}: веса ${weights.byteLength} Б, в описании ${meta.bytes} Б`);
     }
     if (!device.features.has('shader-f16')) throw new Error(`${name}: нужна фича 'shader-f16'`);
+
 
     const { width, height } = inputTexture;
     const { scale } = meta;
@@ -152,7 +160,7 @@ export class CompactSR implements Anime4KPipeline {
           label: `${name}: chroma ${axis}`,
           layout: 'auto',
           compute: {
-            module: device.createShaderModule({ label: `${name}: chroma ${axis}`, code: chromaShader(axis, chromaSigma, chromaThreshold) }),
+            module: device.createShaderModule({ label: `${name}: chroma ${axis}`, code: chromaShader(axis, chromaSigma, chromaThreshold, chromaGuide) }),
             entryPoint: 'main',
           },
         }).then((pipeline) => {
@@ -191,7 +199,9 @@ export class CompactSR implements Anime4KPipeline {
       entries.push({ binding: 3, resource: { buffer: blob } });
       if (last) entries.push({ binding: 4, resource: inputTexture.createView() });
       if (last && chromaView && chromaSampler) {
-        entries.push({ binding: 6, resource: chromaSampler }, { binding: 7, resource: chromaView });
+        // С подсказкой цветность читается по текселям — сэмплера в шейдере нет.
+        if (!(chromaGuide > 0)) entries.push({ binding: 6, resource: chromaSampler });
+        entries.push({ binding: 7, resource: chromaView });
       }
       if (inner) {
         // Веса Winograd (G g Gᵀ) считаются здесь из исходного блоба: 16
@@ -214,7 +224,7 @@ export class CompactSR implements Anime4KPipeline {
         code: inner
           ? winoLayerShader(layer)
           : layerShader({
-            kernel: direct, layer, first, tailScale: last ? scale : undefined, chroma, unshuffle,
+            kernel: direct, layer, first, tailScale: last ? scale : undefined, chroma, chromaGuide, unshuffle,
           }),
       });
       // Раскладка 'auto' видит только привязки, которые шейдер читает, —

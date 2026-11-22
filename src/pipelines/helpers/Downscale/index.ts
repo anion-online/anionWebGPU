@@ -27,6 +27,7 @@ export class Downscale implements Anime4KPipeline {
     targetDimensions,
     filter = 'catmull-rom',
     deRing,
+    clamp = false,
     gate,
     name = 'downscale',
   }: DownscalePipelineDescriptor) {
@@ -86,7 +87,7 @@ export class Downscale implements Anime4KPipeline {
         compute: {
           module,
           entryPoint: 'computeMain',
-          constants: { ...constants, DERING: last ? epilogue.constants.DERING : 0 },
+          constants: { ...constants, DERING: last ? epilogue.constants.DERING : 0, CLAMP: last && clamp ? 1 : 0 },
         },
       }).then((pipeline) => {
         built.pipeline = pipeline;
