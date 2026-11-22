@@ -25,6 +25,9 @@ const SCENARIOS = [
   { id: '480-1080', src: [854, 480], dst: [1920, 1080], checked: true },
   // Kodik отдаёт и 853×480: нечётная сторона у половинной сетки (Э24).
   { id: '853-1080', src: [853, 480], dst: [1706, 960], checked: false },
+  // AniLibria 1080p: полный экран 2K и окно — у «Деталей» с always (Э32).
+  { id: '1080-1440', src: [1920, 1080], dst: [2560, 1440], checked: false },
+  { id: '1080-788', src: [1920, 1080], dst: [1400, 788], checked: false },
   { id: '1080-1080', src: [1920, 1080], dst: [1920, 1080], checked: false },
   { id: '720-2880', src: [1280, 720], dst: [3840, 2160], checked: false },
 ];
@@ -111,6 +114,7 @@ async function presetOptions(mode, precision) {
     chromaSigma: Number($('compactChroma').value),
     chromaThreshold: Number($('compactChromaThreshold').value),
     restore: $('compactRestore').value || undefined,
+    always: true,
     deband: $('deband').checked && {
       threshold: Number($('debandThreshold').value),
       range: Number($('debandRange').value),

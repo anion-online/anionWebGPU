@@ -38,12 +38,18 @@ export interface ModeCompactPresetPipelineDescriptor extends Anime4KPresetPipeli
    * ModeCA. По умолчанию нет.
    */
   restore?: 'before' | 'after';
+  /**
+   * Запускать сеть при любой цели, в том числе не больше исходника (видео
+   * 1080p в окне): ×2, затем уменьшение до цели. По умолчанию выключено — при
+   * цели ≤ 1.2× исходника пресет отдаёт исходный кадр (Э32).
+   */
+  always?: boolean;
 }
 
 /**
  * «Детали»: SRVGGNetCompact ×2 (AnimeJaNai V2 SuperUltraCompact), затем
  * уменьшение до цели, если она меньше 2× (Catmull-Rom). При цели ≤ 1.2×
- * исходника не делает ничего — как ModeArtCNN.
+ * исходника не делает ничего — как ModeArtCNN; с `always` — работает всегда.
  */
 export class ModeCompact implements Anime4KPipeline {
   pipelines: Anime4KPipeline[] = [];
@@ -61,10 +67,11 @@ export class ModeCompact implements Anime4KPipeline {
   constructor({
     device, inputTexture, nativeDimensions, targetDimensions, model, kernel,
     skipUnchanged = false, unchangedThreshold = 0, chromaSigma = 2, chromaThreshold = 0, deband, restore,
+    always = false,
   }: ModeCompactPresetPipelineDescriptor) {
     let currentTexture = inputTexture;
-    if (targetDimensions.width > 1.2 * nativeDimensions.width
-        && targetDimensions.height > 1.2 * nativeDimensions.height) {
+    if (always || (targetDimensions.width > 1.2 * nativeDimensions.width
+        && targetDimensions.height > 1.2 * nativeDimensions.height)) {
       // Ворота — первыми: остальные звенья запускаются из их буфера.
       const gate = skipUnchanged
         ? new FrameGate({ device, inputTexture, threshold: unchangedThreshold })
