@@ -57,7 +57,7 @@ export interface CompactPipelineDescriptor {
    * как без плиток), `meanThreshold` — порог среднего сдвига (0.5). Только
    * половинная сетка с ядрами `fast`/`fast-f32acc`; иначе — весь кадр.
    */
-  tiles?: { threshold: number; meanThreshold?: number };
+  tiles?: { threshold: number; meanThreshold?: number; blockThreshold?: number };
   name?: string;
 }
 
@@ -163,6 +163,7 @@ export class CompactSR implements Anime4KPipeline {
         reach: Math.max(2 * meta.layers.length, chromaSigma > 0 ? (gaussTaps(chromaSigma).length - 1) / 2 + 2 : 0),
         threshold: tiles.threshold,
         meanThreshold: tiles.meanThreshold,
+        blockThreshold: tiles.blockThreshold,
         gate,
         name: `${name}: tiles`,
       })

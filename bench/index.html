@@ -90,7 +90,7 @@
         <select id="denoiseModel"><option>VL</option><option>L</option><option>M</option></select></label>
       <label><input type="checkbox" id="f16"> shader-f16</label>
       <label><input type="checkbox" id="skipUnchanged"> пропуск повторов</label>
-      <label><input type="checkbox" id="tiles"> по плиткам (Э37, ролик; порог — тот же), порог плитки <input type="number" id="tilesThreshold" value="" min="0" step="1" style="width:3em" placeholder="как у ворот">, средний сдвиг плитки <input type="text" id="tilesMean" value="0.5" style="width:6em"> (через запятую — несколько прогонов)</label>
+      <label><input type="checkbox" id="tiles"> по плиткам (Э37, ролик; порог — тот же), порог плитки <input type="number" id="tilesThreshold" value="" min="0" step="1" style="width:3em" placeholder="как у ворот">, средний сдвиг плитки <input type="text" id="tilesMean" value="0.5" style="width:6em"> (через запятую — несколько прогонов), ещё <input type="text" id="tilesExtra" value="" style="width:10em" placeholder="{} JSON"></label>
       <label>порог, уровни 8 бит <input type="number" id="threshold" value="0" min="0" step="1" style="width:3em"></label>
       <label>итераций <input type="number" id="iters" value="60" min="5" style="width:5em"></label>
       <label><input type="checkbox" id="baseline" checked> сравнивать с эталоном</label>

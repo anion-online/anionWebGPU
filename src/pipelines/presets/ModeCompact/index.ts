@@ -58,9 +58,10 @@ export interface ModeCompactPresetPipelineDescriptor extends Anime4KPresetPipeli
    * изменился больше `unchangedThreshold`, остальной выход — прошлый. Только
    * сети половинной сетки (U48/U32/U16). По умолчанию выключено. Объект —
    * свои пороги плитки (уровни 8 бит, см. CompactSR): `threshold` вместо
-   * `unchangedThreshold`, `meanThreshold` — среднего сдвига.
+   * `unchangedThreshold`, `meanThreshold` — среднего сдвига,
+   * `blockThreshold` — среднего по блоку 4×4 (медленные панорамы, Э37).
    */
-  tiles?: boolean | { threshold?: number; meanThreshold?: number };
+  tiles?: boolean | { threshold?: number; meanThreshold?: number; blockThreshold?: number };
 }
 
 /**

@@ -639,6 +639,70 @@ async function checkTiles(mode, device, input, src, dst, precision, video, seek,
   log(`  запасы плиток (порог ${threshold}):\n    ${rows.join('\n    ')}`);
 }
 
+/** Доля пикселей (%), разошедшихся на ≥ 8/255 хотя бы в одном канале. */
+function share8(a, b) {
+  let n = 0;
+  for (let i = 0; i < a.width * a.height; i += 1) {
+    for (let c = 0; c < 3; c += 1) {
+      if (Math.abs(a.data[i * 4 + c] - b.data[i * 4 + c]) >= 8 / 255) { n += 1; break; }
+    }
+  }
+  return n / (a.width * a.height) * 100;
+}
+
+/**
+ * Медленная панорама (Э37, подёргивание фона): неподвижный кадр сдвигается на
+ * доли пикселя за кадр. Плитки и ворота сравниваются с пересчётом каждого
+ * кадра без ворот: доля пикселей с |Δ| ≥ 8/255 и сколько плиток выхода
+ * пересчитано. Плитка, застрявшая на мягком фоне, догоняет скачком.
+ */
+async function checkPan(mode, device, input, src, dst, precision, video, threshold) {
+  const options = await presetOptions(mode, precision);
+  const tilesOption = { ...tilesThreshold(), meanThreshold: tilesMeans()[0], ...tilesExtra() };
+  const { preset: exact } = await build(candidateLib, mode, device, input, src, dst, options);
+  const { preset: gated } = await build(candidateLib, mode, device, input, src, dst, { ...options, skipUnchanged: true, unchangedThreshold: threshold });
+  const { preset: tiled } = await build(candidateLib, mode, device, input, src, dst, { ...options, skipUnchanged: true, unchangedThreshold: threshold, tiles: tilesOption });
+  if (!tiled.tiles) return;
+  const canvas = new OffscreenCanvas(src[0], src[1]);
+  const ctx = canvas.getContext('2d');
+  const frame = await createImageBitmap(video);
+  const rows = [];
+  let worst = null; let worstShare = -1;
+  // Мягкий фон (размытый кадр) — там max |Δ| сдвига мал, и плитка застревает.
+  for (const [blur, speed] of [['none', 0.1], ['none', 0.25], ['blur(2px)', 0.1], ['blur(2px)', 0.25], ['blur(2px)', 0.5], ['blur(2px)', 1]]) {
+    ctx.filter = blur;
+    const before = await tiled.tiles.readStats();
+    let tiledSum = 0; let tiledMax = 0; let gatedSum = 0; let frames = 0;
+    for (let t = 0; t < 48; t += 1) {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, src[0], src[1]);
+      ctx.drawImage(frame, -t * speed, 0);
+      device.queue.copyExternalImageToTexture({ source: canvas }, { texture: input }, src);
+      const encoder = device.createCommandEncoder();
+      exact.pass(encoder);
+      gated.pass(encoder);
+      tiled.pass(encoder);
+      device.queue.submit([encoder.finish()]);
+      if (t < 8) { await device.queue.onSubmittedWorkDone(); continue; }
+      const [e, g, d] = await Promise.all([exact, gated, tiled].map((p) => readTexture(device, p.getOutputTexture())));
+      const st = share8(d, e);
+      tiledSum += st; tiledMax = Math.max(tiledMax, st); gatedSum += share8(g, e); frames += 1;
+      if (st > worstShare) { worstShare = st; worst = [d, e]; }
+    }
+    const after = await tiled.tiles.readStats();
+    const recomputed = (after.outputTiles - before.outputTiles) / ((after.frames - before.frames) * after.tiles) * 100;
+    rows.push(`${blur === 'none' ? '' : `${blur}, `}${speed} px/кадр: плитки |Δ|≥8 — ${tiledSum / frames >= 0.01 ? (tiledSum / frames).toFixed(2) : (tiledSum / frames).toFixed(4)}% (худший кадр ${tiledMax.toFixed(2)}%), `
+      + `ворота — ${(gatedSum / frames).toFixed(4)}%; плиток пересчитано ${recomputed.toFixed(0)}%`);
+    // Следующая скорость — с чистого листа.
+    tiled.tiles.invalidate(); gated.gate?.invalidate();
+  }
+  log(`  панорама (${mode}, плитки ${JSON.stringify(tilesOption)}):\n    ${rows.join('\n    ')}`);
+  if (worst) {
+    show(`${mode}: панорама, плитки (худший кадр)`, worst[0]);
+    show(`${mode}: панорама, |Δ| × 16`, worst[0], worst[1]);
+  }
+}
+
 /**
  * Цена копии кадра (Э37): copyExternalImageToTexture + пустая отправка до
  * onSubmittedWorkDone против одной пустой отправки, на кадрах ролика вперемешку.
@@ -695,6 +759,12 @@ function tilesThreshold() {
   return v === '' ? {} : { threshold: Number(v) };
 }
 
+/** Прочие поля опции tiles со стенда (JSON), для проб. */
+function tilesExtra() {
+  const v = $('tilesExtra')?.value.trim();
+  return v ? JSON.parse(v) : {};
+}
+
 /** Пороги среднего сдвига плитки со стенда: «0.5, 1, 2» — по прогону на каждый. */
 function tilesMeans() {
   const values = $('tilesMean').value.split(',').map((v) => Number(v.trim())).filter((v) => Number.isFinite(v) && v >= 0);
@@ -745,7 +815,7 @@ async function runVideo() {
     const rows = [];
     const variants = [{ skipUnchanged: false }, { skipUnchanged: true }];
     if ($('tiles').checked) {
-      for (const mean of tilesMeans()) variants.push({ skipUnchanged: true, tiles: { ...tilesThreshold(), meanThreshold: mean } });
+      for (const mean of tilesMeans()) variants.push({ skipUnchanged: true, tiles: { ...tilesThreshold(), meanThreshold: mean, ...tilesExtra() } });
     }
     for (const mode of modes) {
       for (const variant of variants) {
@@ -793,6 +863,7 @@ async function runVideo() {
         rows.push({ label, frames: times.length, mean, p95: p95(times), skipped, work });
       }
       if ($('tiles').checked) await checkTiles(mode, device, input, src, dst, precision, video, seek, seconds, fps, threshold);
+      if ($('tiles').checked) await checkPan(mode, device, input, src, dst, precision, video, threshold);
     }
     input.destroy();
     if (gpuErrors) log(`GPU-ошибки: ${gpuErrors} — замер недостоверен`);

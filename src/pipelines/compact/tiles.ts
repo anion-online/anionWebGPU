@@ -30,6 +30,15 @@ export interface TileMapDescriptor {
   threshold: number;
   /** Порог среднего знакового сдвига плитки по каналу, уровни 8 бит. */
   meanThreshold?: number;
+  /**
+   * Порог |Δ| среднего по блоку 4×4, уровни 8 бит; 0 — нет. Медленный сдвиг
+   * мягкого фона (панорама) даёт малый max |Δ| — плитка стоит, пока сдвиг не
+   * накопится, и догоняет скачком, соседние — в другие кадры: фон дёргается
+   * кусками. Среднее по блоку мелкий шум гасит, а сдвиг плавного рисунка —
+   * нет. Шум x264 у Kodik крупный, блоками — там признак срабатывает почти
+   * везде и выигрыш плиток пропадает (Э37).
+   */
+  blockThreshold?: number;
   gate?: FrameGate;
   name?: string;
 }
@@ -50,7 +59,7 @@ export interface TileStats {
 
 const DIFF_WGSL = (tw: number, th: number) => `
 // Плитки, шаг 1: max |Δ| и знаковый сдвиг плитки с опорным, уровни 8 бит.
-struct Params { tilesX: u32, threshold: u32, meanLimit: f32 }
+struct Params { tilesX: u32, threshold: u32, meanLimit: f32, blockLimit: i32 }
 @group(0) @binding(0) var cur: texture_2d<f32>;
 @group(0) @binding(1) var prev: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> flags: array<u32>;
@@ -60,6 +69,9 @@ struct Params { tilesX: u32, threshold: u32, meanLimit: f32 }
 
 var<workgroup> groupMax: atomic<u32>;
 var<workgroup> groupSum: array<atomic<i32>, 3>;
+// Знаковые суммы Δ по блокам 4×4: ${tw / 4}×${th / 4} блоков × 3 канала.
+var<workgroup> blockSum: array<atomic<i32>, ${(tw / 4) * (th / 4) * 3}>;
+var<workgroup> blockMax: atomic<i32>;
 
 @compute @workgroup_size(64, 4)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3u) {
@@ -74,7 +86,18 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
       atomicAdd(&groupSum[0], s.r);
       atomicAdd(&groupSum[1], s.g);
       atomicAdd(&groupSum[2], s.b);
+      if (params.blockLimit > 0) {
+        let b = (j * ${tw / 4}u + lid.x / 4u) * 3u;
+        atomicAdd(&blockSum[b], s.r);
+        atomicAdd(&blockSum[b + 1u], s.g);
+        atomicAdd(&blockSum[b + 2u], s.b);
+      }
     }
+  }
+  workgroupBarrier();
+  let li = lid.y * 64u + lid.x;
+  if (li < ${(tw / 4) * (th / 4) * 3}u) {
+    atomicMax(&blockMax, abs(atomicLoad(&blockSum[li])));
   }
   workgroupBarrier();
   if (lid.x == 0u && lid.y == 0u) {
@@ -82,7 +105,8 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec
     let h = min(${th}u, dim.y - wg.y * ${th}u);
     let sums = abs(vec3f(f32(atomicLoad(&groupSum[0])), f32(atomicLoad(&groupSum[1])), f32(atomicLoad(&groupSum[2]))));
     let shifted = max(sums.x, max(sums.y, sums.z)) > params.meanLimit * f32(w * h);
-    let changed = atomicLoad(&groupMax) > params.threshold || shifted || state[0] != 0u;
+    let blocky = params.blockLimit > 0 && atomicLoad(&blockMax) > params.blockLimit;
+    let changed = atomicLoad(&groupMax) > params.threshold || shifted || blocky || state[0] != 0u;
     flags[wg.y * params.tilesX + wg.x] = select(0u, 1u, changed);
   }
 }
@@ -201,7 +225,7 @@ export class TileMap {
   private readback?: GPUBuffer;
 
   constructor({
-    device, inputTexture, gridW, gridH, layers, reach, threshold, meanThreshold = 0.5, gate, name = 'tiles',
+    device, inputTexture, gridW, gridH, layers, reach, threshold, meanThreshold = 0.5, blockThreshold = 0, gate, name = 'tiles',
   }: TileMapDescriptor) {
     this.name = name;
     this.device = device;
@@ -237,11 +261,13 @@ export class TileMap {
     this.state = device.createBuffer({
       label: `${name}: state`, size: 16, usage: storage | GPUBufferUsage.COPY_SRC,
     });
-    this.params = device.createBuffer({ label: `${name}: params`, size: 12, usage: storage });
+    this.params = device.createBuffer({ label: `${name}: params`, size: 16, usage: storage });
     const p = new ArrayBuffer(16);
     new Uint32Array(p, 0, 2).set([this.tilesX, Math.max(0, Math.floor(threshold))]);
     new Float32Array(p, 8, 1).set([Math.max(0, meanThreshold)]);
-    device.queue.writeBuffer(this.params, 0, p, 0, 12);
+    // Сумма по 16 пикселям блока; 0 — проверка выключена.
+    new Int32Array(p, 12, 1).set([blockThreshold > 0 ? Math.max(1, Math.round(blockThreshold * 16)) : 0]);
+    device.queue.writeBuffer(this.params, 0, p, 0, 16);
     this.invalidate();
 
     const prev = device.createTexture({
