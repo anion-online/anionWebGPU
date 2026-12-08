@@ -2,6 +2,7 @@ import { Downscale, FrameGate } from '../../helpers';
 import { Deband, DebandParams } from '../../denoise/Deband';
 import { Anime4KPipeline, Anime4KPresetPipelineDescriptor, whenReady } from '../../interfaces';
 import { CompactKernel, CompactModelData, CompactSR } from '../../compact';
+import type { TileMap } from '../../compact/tiles';
 import { CNNM } from '../../restore';
 
 export interface ModeCompactPresetPipelineDescriptor extends Anime4KPresetPipelineDescriptor {
@@ -52,6 +53,14 @@ export interface ModeCompactPresetPipelineDescriptor extends Anime4KPresetPipeli
   inputDimensions?: { width: number; height: number };
   /** Цветность по контурам яркости (Э33). См. CompactPipelineDescriptor. */
   chromaGuide?: number;
+  /**
+   * Пересчёт по плиткам (Э37): сеть считает только плитки, где кадр
+   * изменился больше `unchangedThreshold`, остальной выход — прошлый. Только
+   * сети половинной сетки (U48/U32/U16). По умолчанию выключено. Объект —
+   * свои пороги плитки (уровни 8 бит, см. CompactSR): `threshold` вместо
+   * `unchangedThreshold`, `meanThreshold` — среднего сдвига.
+   */
+  tiles?: boolean | { threshold?: number; meanThreshold?: number };
 }
 
 /**
@@ -72,10 +81,15 @@ export class ModeCompact implements Anime4KPipeline {
   /** Дебандинг (deband): параметры меняются на ходу — deband.set(). */
   deband?: Deband;
 
+  /** Плитки (tiles): счётчики — tiles.readStats(). */
+  tiles?: TileMap;
+
+  private network?: CompactSR;
+
   constructor({
     device, inputTexture, nativeDimensions, targetDimensions, model, kernel,
     skipUnchanged = false, unchangedThreshold = 0, chromaSigma = 2, chromaThreshold = 0, deband, restore,
-    always = false, inputDimensions, chromaGuide = 0,
+    always = false, inputDimensions, chromaGuide = 0, tiles = false,
   }: ModeCompactPresetPipelineDescriptor) {
     let currentTexture = inputTexture;
     if (always || (targetDimensions.width > 1.2 * nativeDimensions.width
@@ -114,8 +128,11 @@ export class ModeCompact implements Anime4KPipeline {
 
       const upscale = new CompactSR({
         device, inputTexture: currentTexture, model, kernel, gate, chromaSigma, chromaThreshold, chromaGuide,
+        tiles: tiles ? { threshold: unchangedThreshold, ...(tiles === true ? {} : tiles) } : undefined,
       });
       this.pipelines.push(upscale);
+      this.network = upscale;
+      this.tiles = upscale.tiles;
       currentTexture = upscale.getOutputTexture();
 
       if (targetDimensions.width < 2 * network.width
@@ -139,6 +156,16 @@ export class ModeCompact implements Anime4KPipeline {
 
   updateParam(param: string, value: any): void {
     throw new Error('Preset has no param');
+  }
+
+  /**
+   * Посчитать следующий кадр заново целиком — после смены параметров на ходу
+   * (deband.set()): иначе плитки и ворота пересчитают только то, что
+   * изменилось больше порога.
+   */
+  invalidate(): void {
+    this.gate?.invalidate();
+    this.network?.invalidate();
   }
 
   pass(encoder: GPUCommandEncoder): void {

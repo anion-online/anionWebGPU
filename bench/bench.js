@@ -367,6 +367,8 @@ function compare(a, b, ignoreEdge) {
   return {
     text: `maxΔ ${(maxDiff * 255).toFixed(2)}/255 (без края ${EDGE}px: ${(maxInner * 255).toFixed(2)}) · PSNR ${psnr === Infinity ? '∞' : psnr.toFixed(1)} дБ · Δ≥1/255: ${share.toFixed(2)}% пикс.`,
     ok,
+    maxDiff,
+    mse,
   };
 }
 
@@ -575,6 +577,130 @@ async function stepFrames(video, start, seconds, fps, onFrame) {
   }
 }
 
+/**
+ * Сверка плиток (Э37): та же цепочка с воротами — с плитками и без, кадры
+ * ролика по очереди в обе, выходы сравниваются каждый 4-й кадр. При пороге 0
+ * обязан быть maxΔ 0; при пороге больше — насколько выход отходит от полного
+ * пересчёта (ворота у обоих одни и те же, разница — только от плиток).
+ */
+async function checkTiles(mode, device, input, src, dst, precision, video, seek, seconds, fps, threshold) {
+  const options = { ...(await presetOptions(mode, precision)), skipUnchanged: true, unchangedThreshold: threshold };
+  const { preset: full } = await build(candidateLib, mode, device, input, src, dst, options);
+  const { preset: tiled } = await build(candidateLib, mode, device, input, src, dst, { ...options, tiles: { ...tilesThreshold(), meanThreshold: tilesMeans()[0] } });
+  if (!tiled.tiles) return;
+  let worst = 0; let checked = 0; let n = 0; let worstText = ''; let worstPair = null;
+  await stepFrames(video, seek, Math.min(seconds, 10), fps, async () => {
+    device.queue.copyExternalImageToTexture({ source: video }, { texture: input }, src);
+    const encoder = device.createCommandEncoder();
+    full.pass(encoder);
+    tiled.pass(encoder);
+    device.queue.submit([encoder.finish()]);
+    n += 1;
+    if (n % 4 !== 0) return;
+    const [a, b] = await Promise.all([readTexture(device, tiled.getOutputTexture()), readTexture(device, full.getOutputTexture())]);
+    const verdict = compare(a, b, false);
+    checked += 1;
+    if (verdict.maxDiff >= worst) { worst = verdict.maxDiff; worstText = verdict.text; worstPair = [a, b]; }
+  });
+  log(`  сверка плиток с полным пересчётом (${checked} кадров из ${n}): худший — ${worstText}`);
+  if (worstPair) {
+    show(`${mode}: плитки, худший кадр`, worstPair[0]);
+    show(`${mode}: полный пересчёт`, worstPair[1]);
+    show(`${mode}: |Δ| × 16`, worstPair[0], worstPair[1]);
+  }
+
+  // Логика запасов: кадр ролика, затем он же с заплатками в разных местах (и у
+  // края) — плитки считают только окрестность заплаток. Сравнение с полным
+  // пересчётом; «все плитки» — тот же кадр с принудительным пересчётом всего:
+  // их разница — только от другого кода шейдера, не от запасов.
+  const canvas = new OffscreenCanvas(src[0], src[1]);
+  const ctx = canvas.getContext('2d');
+  const frame = await createImageBitmap(video);
+  const patches = [[100, 100, 40, 30], [600, 300, 8, 8], [0, 0, 70, 20], [src[0] - 30, src[1] - 17, 30, 17], [333, 517, 200, 5], [900, 40, 3, 200]];
+  const rows = [];
+  for (let k = -1; k <= patches.length; k += 1) {
+    ctx.drawImage(frame, 0, 0);
+    if (k >= 0 && k < patches.length) {
+      const [x, y, w, h] = patches[k];
+      ctx.fillStyle = `hsl(${k * 60} 80% 50%)`;
+      ctx.fillRect(x, y, w, h);
+    }
+    if (k === patches.length) tiled.tiles.invalidate();
+    device.queue.copyExternalImageToTexture({ source: canvas }, { texture: input }, src);
+    full.gate?.invalidate();
+    const encoder = device.createCommandEncoder();
+    full.pass(encoder);
+    tiled.pass(encoder);
+    device.queue.submit([encoder.finish()]);
+    const [a, b] = await Promise.all([readTexture(device, tiled.getOutputTexture()), readTexture(device, full.getOutputTexture())]);
+    const verdict = compare(a, b, false);
+    rows.push(`${k < 0 ? 'исходный' : k === patches.length ? 'все плитки' : `заплатка ${patches[k].join(',')}`}: ${verdict.text}`);
+  }
+  log(`  запасы плиток (порог ${threshold}):\n    ${rows.join('\n    ')}`);
+}
+
+/**
+ * Цена копии кадра (Э37): copyExternalImageToTexture + пустая отправка до
+ * onSubmittedWorkDone против одной пустой отправки, на кадрах ролика вперемешку.
+ * Отдельно — сколько держит основной поток сам вызов копии. Решает, нужна ли
+ * importExternalTexture (порог — ~0.5 мс).
+ */
+async function timeCopy(device, video, input, src, seek, seconds, fps) {
+  const copy = []; const empty = []; const call = []; const imported = [];
+  const target = device.createTexture({
+    size: src, format: 'rgba8unorm', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  // Помощник библиотеки (FrameImport): texture_external и свой проход.
+  const frameImport = new candidateLib.FrameImport({ device, texture: target });
+  await frameImport.ready;
+  await stepFrames(video, seek, seconds, fps, async () => {
+    for (let i = 0; i < 3; i += 1) {
+      let t = performance.now();
+      device.queue.submit([device.createCommandEncoder().finish()]);
+      await device.queue.onSubmittedWorkDone();
+      empty.push(performance.now() - t);
+      t = performance.now();
+      device.queue.copyExternalImageToTexture({ source: video }, { texture: input }, src);
+      call.push(performance.now() - t);
+      device.queue.submit([device.createCommandEncoder().finish()]);
+      await device.queue.onSubmittedWorkDone();
+      copy.push(performance.now() - t);
+      // Без копии: кадр как texture_external, свой проход в rgba8unorm.
+      t = performance.now();
+      const encoder = device.createCommandEncoder();
+      frameImport.encode(encoder, video);
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      imported.push(performance.now() - t);
+    }
+  });
+  // Тот же кадр двумя путями: копия и свой проход должны совпасть.
+  device.queue.copyExternalImageToTexture({ source: video }, { texture: input }, src);
+  {
+    const encoder = device.createCommandEncoder();
+    frameImport.encode(encoder, video);
+    device.queue.submit([encoder.finish()]);
+  }
+  const [viaImport, viaCopy] = await Promise.all([readTexture(device, target), readTexture(device, input)]);
+  log(`копия против importExternalTexture, тот же кадр: ${compare(viaImport, viaCopy, false).text}`);
+  target.destroy();
+  log(`копия кадра ${src.join('×')}: ${fmt(median(copy))} мс против пустой отправки ${fmt(median(empty))} мс `
+    + `(медианы, ${copy.length} замеров; p95 копии ${fmt(p95(copy))}); сам вызов на основном потоке ${fmt(median(call))} мс; `
+    + `importExternalTexture + свой проход: ${fmt(median(imported))} мс (p95 ${fmt(p95(imported))})`);
+}
+
+/** Свой порог плитки со стенда; пусто — как у ворот. */
+function tilesThreshold() {
+  const v = $('tilesThreshold').value.trim();
+  return v === '' ? {} : { threshold: Number(v) };
+}
+
+/** Пороги среднего сдвига плитки со стенда: «0.5, 1, 2» — по прогону на каждый. */
+function tilesMeans() {
+  const values = $('tilesMean').value.split(',').map((v) => Number(v.trim())).filter((v) => Number.isFinite(v) && v >= 0);
+  return values.length ? values : [0.5];
+}
+
 /** Гистограмма max |Δ| кадра с опорным, в уровнях 8 бит. */
 const DIFF_BUCKETS = [[0, 0], [1, 1], [2, 2], [3, 4], [5, 8], [9, 32], [33, Infinity]];
 
@@ -614,17 +740,26 @@ async function runVideo() {
     });
     log(`ролик ${src.join('×')} → ${dst.join('×')}, ${seconds} с с ${seek.toFixed(1)} с, ${fps} к/с, порог ${threshold}`);
 
+    await timeCopy(device, video, input, src, seek, Math.min(seconds, 8), fps);
+
     const rows = [];
+    const variants = [{ skipUnchanged: false }, { skipUnchanged: true }];
+    if ($('tiles').checked) {
+      for (const mean of tilesMeans()) variants.push({ skipUnchanged: true, tiles: { ...tilesThreshold(), meanThreshold: mean } });
+    }
     for (const mode of modes) {
-      for (const skipUnchanged of [false, true]) {
-        const label = `${mode}${useF16 ? '/f16' : ''} · ${skipUnchanged ? `с воротами (порог ${threshold})` : 'без ворот'}`;
+      for (const variant of variants) {
+        const { skipUnchanged, tiles } = variant;
+        const label = `${mode}${useF16 ? '/f16' : ''} · ${skipUnchanged ? `с воротами (порог ${threshold})` : 'без ворот'}${tiles ? ` + плитки (${tiles.threshold === undefined ? '' : `порог ${tiles.threshold}, `}сдвиг ${tiles.meanThreshold})` : ''}`;
         log(`▶ ${label}`);
         const { preset } = await build(candidateLib, mode, device, input, src, dst, {
           ...(await presetOptions(mode, precision)),
-          skipUnchanged, unchangedThreshold: threshold,
+          ...variant, unchangedThreshold: threshold,
         });
+        if (tiles && !preset.tiles) log('  плиток нет: не половинная сетка или не ModeCompact');
         // Сборка прогнала один кадр; счётчики ворот — с начала ролика.
         const before = preset.gate ? await preset.gate.readStats() : null;
+        const tilesBefore = preset.tiles ? await preset.tiles.readStats() : null;
         const times = []; const hist = DIFF_BUCKETS.map(() => 0);
         await stepFrames(video, seek, seconds, fps, async () => {
           const start = performance.now();
@@ -645,19 +780,30 @@ async function runVideo() {
           skipped = (after.skipped - before.skipped) / (after.frames - before.frames);
           log(`  max |Δ| с опорным (уровни 8 бит): ${DIFF_BUCKETS.map(([lo, hi], i) => `${lo === hi ? lo : `${lo}–${hi === Infinity ? '∞' : hi}`}: ${hist[i]}`).join(' · ')}`);
         }
+        let work = null;
+        if (preset.tiles) {
+          const t = await preset.tiles.readStats();
+          const full = times.length * t.tiles * t.layers;
+          work = (t.layerTiles - tilesBefore.layerTiles) / full;
+          log(`  плитки: работа слоёв ${(work * 100).toFixed(1)}% от полного пересчёта всех кадров, `
+            + `выход ${((t.outputTiles - tilesBefore.outputTiles) / (times.length * t.tiles) * 100).toFixed(1)}%, `
+            + `кадров через ворота ${t.frames - tilesBefore.frames} из ${times.length}`);
+        }
         const mean = times.reduce((a, b) => a + b, 0) / times.length;
-        rows.push({ label, frames: times.length, mean, p95: p95(times), skipped });
+        rows.push({ label, frames: times.length, mean, p95: p95(times), skipped, work });
       }
+      if ($('tiles').checked) await checkTiles(mode, device, input, src, dst, precision, video, seek, seconds, fps, threshold);
     }
     input.destroy();
     if (gpuErrors) log(`GPU-ошибки: ${gpuErrors} — замер недостоверен`);
 
     $('results').innerHTML = `
       <table>
-        <tr><th>прогон</th><th>кадров</th><th>кадр, мс (среднее / p95)</th><th>повторов</th></tr>
+        <tr><th>прогон</th><th>кадров</th><th>кадр, мс (среднее / p95)</th><th>повторов</th><th>работа слоёв</th></tr>
         ${rows.map((r) => `<tr><td>${r.label}</td><td>${r.frames}</td>
           <td>${fmt(r.mean)} / ${fmt(r.p95)}</td>
-          <td>${r.skipped === null ? '—' : `${(r.skipped * 100).toFixed(1)}%`}</td></tr>`).join('')}
+          <td>${r.skipped === null ? '—' : `${(r.skipped * 100).toFixed(1)}%`}</td>
+          <td>${r.work === null ? '—' : `${(r.work * 100).toFixed(1)}%`}</td></tr>`).join('')}
       </table>
       <p class="muted">«Кадр» — копия кадра + цепочка до onSubmittedWorkDone, как в цикле anion.
       Ролик проходится покадрово перемоткой, без потерь кадров; среднее по всем кадрам

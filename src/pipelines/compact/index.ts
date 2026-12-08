@@ -1,11 +1,13 @@
 import { Anime4KPipeline } from '../interfaces';
 import { FrameGate, Launch, launcher } from '../helpers/FrameGate';
+import { TileMap } from './tiles';
 import {
-  CHROMA_GROUP, chromaShader, CompactKernel, CompactModelMeta, groups, kernelRegion, layerBases, layerMatrices,
+  CHROMA_GROUP, chromaShader, gaussTaps, CompactKernel, CompactModelMeta, groups, kernelRegion, layerBases, layerMatrices,
   layerShader, packMatrices, WINO_REGION, winoLayerShader, winoMatrices,
 } from './shaders';
 
 export type { CompactKernel, CompactLayerMeta, CompactModelMeta } from './shaders';
+export type { TileMap, TileStats } from './tiles';
 
 /** Веса и описание модели — как их выдаёт конвертер anion-dl. */
 export interface CompactModelData {
@@ -48,6 +50,14 @@ export interface CompactPipelineDescriptor {
    * выхода следует чёткой яркости сети вместо билинейной выборки.
    */
   chromaGuide?: number;
+  /**
+   * Пересчёт по плиткам (Э37): слои считают только плитки 64×16 входа, где
+   * кадр изменился, с запасом под поле зрения; остальной выход — прошлый.
+   * `threshold` — порог max |Δ| плитки в уровнях 8 бит (0 — выход бит в бит
+   * как без плиток), `meanThreshold` — порог среднего сдвига (0.5). Только
+   * половинная сетка с ядрами `fast`/`fast-f32acc`; иначе — весь кадр.
+   */
+  tiles?: { threshold: number; meanThreshold?: number };
   name?: string;
 }
 
@@ -77,9 +87,12 @@ export class CompactSR implements Anime4KPipeline {
 
   private launch: Launch;
 
+  /** Пересчёт по плиткам (`tiles`): счётчики — tiles.readStats(). */
+  tiles?: TileMap;
+
   constructor({
     device, inputTexture, model, kernel = 'fast', gate, chromaSigma = 0, chromaThreshold = 0,
-    chromaGuide = 0, name = 'CompactSR',
+    chromaGuide = 0, tiles, name = 'CompactSR',
   }: CompactPipelineDescriptor) {
     this.name = name;
     const { meta, weights } = model;
@@ -136,6 +149,26 @@ export class CompactSR implements Anime4KPipeline {
     device.queue.writeBuffer(blob, 0, halves);
 
     const compiling: Promise<void>[] = [];
+
+    // Плитки — до цветности и слоёв: разница с опорным, списки, опорный кадр.
+    const tileMap = tiles && unshuffle && !wino
+      ? new TileMap({
+        device,
+        inputTexture,
+        gridW,
+        gridH,
+        layers: meta.layers.length,
+        // Сеть: L слоёв 3×3 на сетке — 2L пикселей входа; цветность: гаусс
+        // (3σ) и выборка соседей при растяжении.
+        reach: Math.max(2 * meta.layers.length, chromaSigma > 0 ? (gaussTaps(chromaSigma).length - 1) / 2 + 2 : 0),
+        threshold: tiles.threshold,
+        meanThreshold: tiles.meanThreshold,
+        gate,
+        name: `${name}: tiles`,
+      })
+      : undefined;
+    this.tiles = tileMap;
+    if (tileMap) compiling.push(tileMap.ready);
 
     // Цветность — до слоёв: последний слой читает её при записи выхода.
     const chroma = chromaSigma > 0;
@@ -198,6 +231,8 @@ export class CompactSR implements Anime4KPipeline {
       ];
       entries.push({ binding: 3, resource: { buffer: blob } });
       if (last) entries.push({ binding: 4, resource: inputTexture.createView() });
+      const cells = tileMap?.layer(index);
+      if (cells) entries.push({ binding: 8, resource: { buffer: cells.cells } });
       if (last && chromaView && chromaSampler) {
         // С подсказкой цветность читается по текселям — сэмплера в шейдере нет.
         if (!(chromaGuide > 0)) entries.push({ binding: 6, resource: chromaSampler });
@@ -225,11 +260,15 @@ export class CompactSR implements Anime4KPipeline {
           ? winoLayerShader(layer)
           : layerShader({
             kernel: direct, layer, first, tailScale: last ? scale : undefined, chroma, chromaGuide, unshuffle,
+            tiled: Boolean(cells),
           }),
       });
       // Раскладка 'auto' видит только привязки, которые шейдер читает, —
       // группа собирается после компиляции.
-      const step: Step = { bindGroup: undefined as unknown as GPUBindGroup, launch: inner ? winoLaunch : undefined };
+      const step: Step = {
+        bindGroup: undefined as unknown as GPUBindGroup,
+        launch: inner ? winoLaunch : cells?.launch,
+      };
       this.steps.push(step);
       compiling.push(device.createComputePipelineAsync({
         label: `${name}: layer ${index}`,
@@ -256,8 +295,15 @@ export class CompactSR implements Anime4KPipeline {
     throw new Error(`${this.name} has no param.`);
   }
 
+  /** Посчитать следующий кадр целиком (плитки), даже если он не изменился. */
+  invalidate(): void {
+    this.tiles?.invalidate();
+  }
+
   pass(encoder: GPUCommandEncoder): void {
+    this.tiles?.reset(encoder);
     const pass = encoder.beginComputePass({ label: this.name });
+    this.tiles?.encode(pass);
     this.steps.forEach((step) => {
       if (!step.pipeline) throw new Error(`${this.name}: шейдеры ещё компилируются — дождитесь ready.`);
       pass.setPipeline(step.pipeline);

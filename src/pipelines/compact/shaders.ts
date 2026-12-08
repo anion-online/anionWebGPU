@@ -172,6 +172,11 @@ export interface LayerShaderOptions {
   chromaGuide?: number;
   /** Сеть на половинной сетке (`SRVGGNetCompactU`), только быстрые ядра. */
   unshuffle?: boolean;
+  /**
+   * Пересчёт по плиткам (Э37, только половинная сетка): группа берёт свою
+   * плитку из списка `cells` (привязка 8, `y << 16 | x`), а не из workgroup_id.
+   */
+  tiled?: boolean;
 }
 
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
@@ -520,13 +525,14 @@ function fastMain(
  * (последний слой с `chroma`).
  */
 export function layerShader({
-  kernel, layer, first, tailScale, chroma = false, chromaGuide = 0, unshuffle = false,
+  kernel, layer, first, tailScale, chroma = false, chromaGuide = 0, unshuffle = false, tiled = false,
 }: LayerShaderOptions): string {
   if (unshuffle) {
     return unshuffleLayerShader({
-      kernel, layer, first, tailScale, chroma, chromaGuide,
+      kernel, layer, first, tailScale, chroma, chromaGuide, tiled,
     });
   }
+  if (tiled) throw new Error('Compact: плитки есть только у половинной сетки');
   const withChroma = Boolean(tailScale) && chroma;
   const inGroups = first ? 1 : layer.inGroups;
   const { threads } = geometry(kernel, Boolean(tailScale));
@@ -583,7 +589,7 @@ const U_BLOCK: [number, number] = [2, 2];
 const U_TILE_GROUPS = 6;
 
 function unshuffleLayerShader({
-  kernel, layer, first, tailScale, chroma = false, chromaGuide = 0,
+  kernel, layer, first, tailScale, chroma = false, chromaGuide = 0, tiled = false,
 }: Omit<LayerShaderOptions, 'unshuffle'>): string {
   if (kernel !== 'fast' && kernel !== 'fast-f32acc') {
     throw new Error(`Compact: половинная сетка есть только у ядер fast и fast-f32acc, не у ${kernel}`);
@@ -637,8 +643,11 @@ function unshuffleLayerShader({
     }`;
 
   const lines = [
-    `  let baseX = i32(wg.x * ${rw}u) - 1;`,
-    `  let baseY = i32(wg.y * ${rh}u) - 1;`,
+    tiled
+      ? '  let cell = vec2u(cells[wg.x] & 0xffffu, cells[wg.x] >> 16u);'
+      : '  let cell = wg.xy;',
+    `  let baseX = i32(cell.x * ${rw}u) - 1;`,
+    `  let baseY = i32(cell.y * ${rh}u) - 1;`,
     ...range(mine).flatMap((k) => px.map((_, j) => `  var a${k}_${j} = ${acc}(0.0);`)),
     '  for (var part = 0u; part < IN_G; part += CHUNK) {',
     `    for (var i = li; i < HW * HH; i += ${threads}u) {
@@ -670,8 +679,8 @@ ${fill}
 
   px.forEach(({ dx, dy }, j) => {
     lines.push(`  {
-    let ox = wg.x * ${rw}u + lid.x + ${dx}u;
-    let oy = wg.y * ${rh}u + lid.y + ${dy}u;
+    let ox = cell.x * ${rw}u + lid.x + ${dx}u;
+    let oy = cell.y * ${rh}u + lid.y + ${dy}u;
     if (ox < dims.width && oy < dims.height) {`);
     for (let k = 0; k < mine; k += 1) {
       lines.push(`      var r${k} = a${k}_${j} + ${acc}(blob[dims.biasBase + ${og(k)}]);`);
@@ -709,6 +718,7 @@ ${tailScale
 ${tailScale ? '@group(0) @binding(4) var orig: texture_2d<f32>;' : ''}
 @group(0) @binding(5) var<storage, read> weights: array<mat4x4<f16>>;
 ${withChroma ? chromaBindings(chromaGuide) : ''}
+${tiled ? '@group(0) @binding(8) var<storage, read> cells: array<u32>;' : ''}
 var<workgroup> tile: array<V, ${hw * hh * chunk}>;
 
 @compute @workgroup_size(${U_THREADS.join(', ')})
