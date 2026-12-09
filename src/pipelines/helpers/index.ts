@@ -7,3 +7,4 @@ export * from './ClampHighlights';
 export * from './CNN';
 export * from './FrameGate';
 export * from './FrameImport';
+export * from './PanMotion';
